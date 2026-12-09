@@ -1389,10 +1389,10 @@ impl ExcelRenderer {
             .map_err(|e| RenderError::Format(e.to_string()))?;
 
         // Get calendar for working day detection
-        let calendar = self.calendar.clone().unwrap_or_else(|| {
-            // Try to get from project, otherwise use default
-            project.calendars.first().cloned().unwrap_or_default()
-        });
+        let calendar = self
+            .calendar
+            .clone()
+            .unwrap_or_else(|| project.effective_calendar());
 
         // Column layout (same as weekly with dependencies):
         // Task ID(0), Activity(1), Lvl(2), M(3), Profile(4), Depends(5), Type(6), Lag(7), Effort(8), Start(9), End(10), Days(11+)
@@ -3039,12 +3039,7 @@ impl ExcelRenderer {
         sheet.set_column_width(8, 30).ok(); // Diagnostics
 
         // Get project calendar for fallback
-        let project_calendar = project
-            .calendars
-            .iter()
-            .find(|c| c.id == project.calendar)
-            .cloned()
-            .unwrap_or_else(Calendar::default);
+        let project_calendar = project.effective_calendar();
 
         // Collect tasks in WBS order
         let wbs_order = Self::collect_wbs_order(&project.tasks, 0);

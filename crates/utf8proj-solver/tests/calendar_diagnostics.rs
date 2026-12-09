@@ -4,10 +4,13 @@
 
 use chrono::{Datelike, Local};
 use utf8proj_core::{
-    Calendar, CollectingEmitter, DiagnosticCode, Duration, Holiday, Project, Resource, Scheduler,
-    Task, TimeRange,
+    Calendar, CollectingEmitter, DiagnosticCode, Duration, Holiday, Project, Resource,
+    ScheduleError, Scheduler, Task, TimeRange,
 };
-use utf8proj_solver::{analyze_project, AnalysisConfig, CpmSolver};
+use utf8proj_solver::{
+    analyze_project, level_resources_with_options, AnalysisConfig, CpmSolver, LevelingOptions,
+    LevelingStrategy,
+};
 
 /// Helper to get current date
 fn today() -> chrono::NaiveDate {
@@ -79,6 +82,53 @@ fn c002_no_working_days() {
             .any(|d| d.code == DiagnosticCode::C002NoWorkingDays && d.message.contains("no_days")),
         "Should emit C002NoWorkingDays for calendar with no working days"
     );
+}
+
+#[test]
+fn empty_effective_calendar_fails_scheduling_and_all_leveling_strategies() {
+    let mut project = Project::new("Invalid project calendar");
+    project
+        .tasks
+        .push(Task::new("task").duration(Duration::days(1)));
+    let solver = CpmSolver::new();
+    let base_schedule = solver.schedule(&project).unwrap();
+
+    let mut calendar = Calendar::default();
+    calendar.id = "empty".into();
+    calendar.working_days.clear();
+    project.calendar = calendar.id.clone();
+    project.calendars.push(calendar.clone());
+
+    assert!(matches!(
+        solver.schedule(&project),
+        Err(ScheduleError::Infeasible(message))
+            if message == "calendar 'empty' has no working days defined"
+    ));
+
+    for strategy in [
+        LevelingStrategy::CriticalPathFirst,
+        LevelingStrategy::Hybrid,
+        LevelingStrategy::ReadyFirst,
+    ] {
+        let result = level_resources_with_options(
+            &project,
+            &base_schedule,
+            &calendar,
+            &LevelingOptions {
+                strategy,
+                ..LevelingOptions::default()
+            },
+        );
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(
+            result.diagnostics[0].code,
+            DiagnosticCode::C002NoWorkingDays
+        );
+        assert_eq!(
+            result.leveled_schedule.project_end,
+            base_schedule.project_end
+        );
+    }
 }
 
 /// Test: C010 - Task scheduled on non-working day emits warning

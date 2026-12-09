@@ -1289,14 +1289,11 @@ fn check_calendars(
         }
 
         // C002: No working days
-        if calendar.working_days.is_empty() {
+        if let Err(error) = calendar.validate_working_days() {
             emitter.emit(
-                Diagnostic::error(
-                    DiagnosticCode::C002NoWorkingDays,
-                    format!("calendar '{}' has no working days defined", calendar.id),
-                )
-                .with_file(config.file.clone().unwrap_or_default())
-                .with_hint("add working_days: mon-fri"),
+                Diagnostic::error(DiagnosticCode::C002NoWorkingDays, error)
+                    .with_file(config.file.clone().unwrap_or_default())
+                    .with_hint("add working_days: mon-fri"),
             );
         }
 
@@ -1393,19 +1390,18 @@ fn check_calendars(
         leaves
     }
 
+    let project_calendar = project.effective_calendar();
     for task in collect_leaf_tasks(&project.tasks) {
-        let project_calendar = &project.calendar;
-
         for assignment in &task.assigned {
             if let Some(resource) = project.get_resource(&assignment.resource_id) {
                 if let Some(rc) = resource.calendar.as_ref() {
-                    if project_calendar != rc {
+                    if &project_calendar.id != rc {
                         emitter.emit(
                             Diagnostic::warning(
                                 DiagnosticCode::C011CalendarMismatch,
                                 format!(
                                     "task '{}' uses project calendar '{}' but assigned resource '{}' uses calendar '{}'",
-                                    task.id, project_calendar, resource.id, rc
+                                    task.id, project_calendar.id, resource.id, rc
                                 ),
                             )
                             .with_file(config.file.clone().unwrap_or_default())
@@ -1420,14 +1416,6 @@ fn check_calendars(
 
     // C010: Task scheduled on non-working day (requires schedule)
     if let Some(sched) = schedule {
-        // Tasks use the project's calendar
-        let project_calendar = project
-            .calendars
-            .iter()
-            .find(|c| c.id == project.calendar)
-            .cloned()
-            .unwrap_or_default();
-
         for (task_id, task_schedule) in &sched.tasks {
             // Check start date against project calendar
             let start_weekday = task_schedule.start.weekday().num_days_from_sunday() as u8;
@@ -2735,6 +2723,11 @@ fn emit_project_summary(
 
 impl Scheduler for CpmSolver {
     fn schedule(&self, project: &Project) -> Result<Schedule, ScheduleError> {
+        let calendar = project.effective_calendar();
+        calendar
+            .validate_working_days()
+            .map_err(ScheduleError::Infeasible)?;
+
         // Step 1: Flatten tasks with context for dependency resolution
         let (task_map, context_map) = flatten_tasks_with_context(&project.tasks);
 
@@ -2763,16 +2756,7 @@ impl Scheduler for CpmSolver {
         let sorted_ids = topo_result.sorted_ids;
         let successors_map = topo_result.successors;
 
-        // Step 3: Get calendar (use first calendar or default)
-        let calendar = project
-            .calendars
-            .iter()
-            .find(|c| c.id == project.calendar)
-            .or_else(|| project.calendars.first())
-            .cloned()
-            .unwrap_or_default();
-
-        // Step 3b: Resolve effective status_date (RFC-0004, C-01)
+        // Step 3: Resolve effective status_date (RFC-0004, C-01)
         // Priority: CLI override > project.status_date > today()
         let status_date = self.effective_status_date(project);
         let status_date_days = date_to_working_days(project.start, status_date, &calendar);
@@ -3803,12 +3787,7 @@ impl CpmSolver {
         let scheduled_task = schedule.tasks.get(&task.id)?;
 
         // Get the calendar for this task (use project calendar)
-        let calendar = project
-            .calendars
-            .iter()
-            .find(|c| c.id == project.calendar)
-            .cloned()
-            .unwrap_or_default();
+        let calendar = project.effective_calendar();
 
         let start = scheduled_task.start;
         let finish = scheduled_task.finish;

@@ -301,12 +301,7 @@ fn hover_for_task(
             }
 
             // Calendar Impact section
-            let project_calendar = project
-                .calendars
-                .iter()
-                .find(|c| c.id == project.calendar)
-                .cloned()
-                .unwrap_or_else(Calendar::default);
+            let project_calendar = project.effective_calendar();
 
             let (working_days, weekend_days, holiday_days) =
                 calculate_calendar_impact(st.start, st.finish, &project_calendar);
@@ -1050,7 +1045,13 @@ mod tests {
 
     #[test]
     fn hover_task_with_schedule_critical_path() {
-        let project = make_test_project();
+        let mut project = make_test_project();
+        project.calendar = "missing".into();
+        project.calendars = vec![Calendar {
+            id: "short_week".into(),
+            working_days: vec![1, 2, 3, 4],
+            ..Calendar::default()
+        }];
         let task = find_task_by_id(&project.tasks, "task1").unwrap();
 
         // Create a schedule with this task on the critical path
@@ -1091,6 +1092,7 @@ mod tests {
         assert!(content.contains("📅 **Schedule:** 2025-01-06 → 2025-01-10"));
         assert!(content.contains("⏱️ Duration: 5 days"));
         assert!(content.contains("🔴 **Critical Path**"));
+        assert!(content.contains("• 4 working days, 1 weekend days"));
     }
 
     #[test]

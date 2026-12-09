@@ -88,8 +88,9 @@ enum Commands {
         #[arg(long)]
         max_delay_factor: Option<f64>,
 
-        /// Leveling strategy (critical-path-first or hybrid)
+        /// Leveling strategy (critical-path-first, hybrid, or ready-first)
         /// hybrid: Uses BDD conflict clustering for better performance on large projects
+        /// ready-first: Books the earliest feasible dependency-ready task, with ties in plan order
         #[arg(long, default_value = "critical-path-first")]
         leveling_strategy: String,
 
@@ -745,6 +746,26 @@ fn cmd_schedule(
         None
     };
 
+    let diag_config = DiagnosticConfig {
+        strict,
+        quiet,
+        base_path: file.parent().map(|p| p.to_path_buf()),
+        explain,
+    };
+
+    let ready_first = leveling && leveling_strategy == "ready-first";
+    let calendar = project.effective_calendar();
+    if let Err(error) = calendar.validate_working_days() {
+        return emit_schedule_error(
+            Diagnostic::error(DiagnosticCode::C002NoWorkingDays, error)
+                .with_hint("add working_days: mon-fri"),
+            file,
+            format,
+            output,
+            diag_config,
+        );
+    }
+
     // Create solver with status date override if provided (RFC-0004: C-01)
     let solver = if let Some(date) = status_date_override {
         CpmSolver::with_status_date(date)
@@ -863,11 +884,10 @@ fn cmd_schedule(
 
     // Apply resource leveling if enabled (RFC-0003: explicit opt-in)
     let (schedule, leveling_diagnostics) = if leveling {
-        let calendar = project.calendars.first().cloned().unwrap_or_default();
-
         // Parse leveling strategy (RFC-0014)
         let strategy = match leveling_strategy {
             "hybrid" => utf8proj_solver::LevelingStrategy::Hybrid,
+            "ready-first" => utf8proj_solver::LevelingStrategy::ReadyFirst,
             "critical-path-first" | _ => utf8proj_solver::LevelingStrategy::CriticalPathFirst,
         };
 
@@ -879,6 +899,15 @@ fn cmd_schedule(
             optimal_timeout_ms: effective_timeout,
         };
         let result = level_resources_with_options(&project, &base_schedule, &calendar, &options);
+        if ready_first {
+            if let Some(error) = result
+                .diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.code == DiagnosticCode::E003InfeasibleConstraint)
+            {
+                return emit_schedule_error(error.clone(), file, format, output, diag_config);
+            }
+        }
 
         // Report leveling metrics if not quiet
         if !quiet {
@@ -906,9 +935,8 @@ fn cmd_schedule(
 
     analyze_project(&project, Some(&schedule), &analysis_config, &mut collector);
 
-    // Calculate and emit resource utilization (I003)
-    if !project.resources.is_empty() {
-        let calendar = project.calendars.first().cloned().unwrap_or_default();
+    // This utilization calculation assumes every project working day in the span is booked.
+    if !ready_first && !project.resources.is_empty() {
         let utilization = calculate_utilization(&project, &schedule, &calendar);
 
         // Build utilization message
@@ -952,14 +980,6 @@ fn cmd_schedule(
                 .with_file(file.to_path_buf()),
         );
     }
-
-    // Configure diagnostic output
-    let diag_config = DiagnosticConfig {
-        strict,
-        quiet,
-        base_path: file.parent().map(|p| p.to_path_buf()),
-        explain,
-    };
 
     // Filter diagnostics if --calendars flag is set (clone to get owned Diagnostics)
     let diagnostics: Vec<Diagnostic> = if calendars {
@@ -1128,10 +1148,6 @@ fn cmd_gantt(
         // Apply daily granularity if requested
         if daily {
             renderer = renderer.daily().days(days);
-            // Use project calendar for working day detection
-            if let Some(calendar) = project.calendars.first().cloned() {
-                renderer = renderer.with_calendar(calendar);
-            }
 
             // Auto-detect if days parameter is insufficient for full project
             let schedule_end = schedule.project_end;
@@ -1543,6 +1559,31 @@ fn format_text(
     }
 
     output
+}
+
+fn emit_schedule_error(
+    error: Diagnostic,
+    file: &std::path::Path,
+    format: &str,
+    output: Option<&std::path::Path>,
+    config: DiagnosticConfig,
+) -> Result<()> {
+    let error = error.with_file(file.to_path_buf());
+    if format == "json" {
+        let mut emitter = JsonEmitter::new(config);
+        emitter.emit(error);
+        let document = serde_json::json!({ "diagnostics": emitter.to_json_value() });
+        let result = serde_json::to_string_pretty(&document)?;
+        if let Some(path) = output {
+            fs::write(path, result)
+                .with_context(|| format!("Failed to write diagnostics to '{}'", path.display()))?;
+        } else {
+            println!("{result}");
+        }
+    } else {
+        TerminalEmitter::new(std::io::stderr(), config).emit(error);
+    }
+    anyhow::bail!("Failed to generate schedule");
 }
 
 /// Format schedule as JSON with diagnostics included
