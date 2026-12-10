@@ -10,6 +10,8 @@
 //! - Original schedule preserved alongside leveled schedule
 //! - L001-L004 diagnostics emitted for transparency
 
+mod ready_first;
+
 use crate::bdd::BddConflictAnalyzer;
 use chrono::NaiveDate;
 use rayon::prelude::*;
@@ -60,6 +62,9 @@ pub enum LevelingStrategy {
     /// Uses BDD to identify conflict clusters, then applies heuristic
     /// leveling within clusters. More efficient for large projects.
     Hybrid,
+    /// Schedule the dependency-ready task with the earliest feasible resource slot.
+    /// Break ties in original plan order.
+    ReadyFirst,
 }
 
 /// Structured reason for a leveling delay
@@ -255,11 +260,8 @@ impl ResourceTimeline {
         self.find_available_slot_with_limit(duration_days, units, earliest_start, calendar, 2000)
     }
 
-    /// Find first available slot with a custom search limit.
-    ///
-    /// Returns `None` if no slot is found within `max_search_days` working days.
-    ///
-    /// Optimized to skip over blocked periods using BTreeMap's sorted iteration.
+    /// Find the first available slot whose start is within the search limit.
+    /// The limit counts working days. The slot itself may extend beyond it.
     pub fn find_available_slot_with_limit(
         &self,
         duration_days: i64,
@@ -268,118 +270,71 @@ impl ResourceTimeline {
         calendar: &Calendar,
         max_search_days: i64,
     ) -> Option<NaiveDate> {
-        // Early exit: if units exceed capacity, no slot will ever work
-        if units > self.capacity {
+        if units > self.capacity || max_search_days <= 0 {
+            return None;
+        }
+        if duration_days <= 0 {
+            return Some(earliest_start);
+        }
+        if calendar.working_days.is_empty() {
             return None;
         }
 
         let available_capacity = self.capacity - units;
-        let mut candidate = earliest_start;
-        let mut working_days_searched: i64 = 0;
+        let mut candidate = next_working_day(earliest_start, calendar);
+        let mut working_days_searched = 0;
 
-        while working_days_searched < max_search_days {
-            // Check if all days in this slot are available
-            let slot_result =
-                self.check_slot_available(candidate, duration_days, available_capacity, calendar);
-
-            match slot_result {
+        while working_days_searched < max_search_days && calendar.is_working_day(candidate) {
+            match self.check_slot_available(
+                candidate,
+                duration_days,
+                available_capacity,
+                calendar,
+            )? {
                 SlotCheckResult::Available => return Some(candidate),
-                SlotCheckResult::BlockedUntil(blocked_end) => {
-                    // Count working days from candidate to blocked_end (inclusive)
-                    let days_skipped = count_working_days_between(candidate, blocked_end, calendar);
-                    working_days_searched += days_skipped.max(1);
-
-                    // Skip to the day after the blocked period
-                    candidate = blocked_end.succ_opt().unwrap_or(blocked_end);
-                    // Skip non-working days
-                    while !calendar.is_working_day(candidate) {
-                        candidate = candidate.succ_opt().unwrap_or(candidate);
+                SlotCheckResult::BlockedUntil(blocked_day) => {
+                    working_days_searched +=
+                        count_working_days(candidate, blocked_day, calendar) + 1;
+                    if working_days_searched >= max_search_days {
+                        return None;
                     }
-                }
-                SlotCheckResult::NoCapacity => {
-                    // Move to next working day
-                    candidate = candidate.succ_opt().unwrap_or(candidate);
-                    while !calendar.is_working_day(candidate) {
-                        candidate = candidate.succ_opt().unwrap_or(candidate);
-                    }
-                    working_days_searched += 1;
+                    candidate = next_working_day(blocked_day.succ_opt()?, calendar);
                 }
             }
         }
 
-        // No slot found within search limit
         None
     }
 
-    /// Check if a slot starting at `start` with `duration_days` is available.
-    /// Returns the result indicating availability or when the blocking ends.
     fn check_slot_available(
         &self,
         start: NaiveDate,
         duration_days: i64,
         available_capacity: f32,
         calendar: &Calendar,
-    ) -> SlotCheckResult {
-        let mut check_date = start;
-        let mut working_days_checked = 0;
-        let mut latest_blocked_date: Option<NaiveDate> = None;
+    ) -> Option<SlotCheckResult> {
+        let is_blocked =
+            |date| self.usage.get(&date).map_or(0.0, |day| day.total_units) > available_capacity;
+        let mut working_days = std::iter::successors(Some(start), NaiveDate::succ_opt)
+            .filter(|&date| calendar.is_working_day(date));
 
-        while working_days_checked < duration_days {
-            if calendar.is_working_day(check_date) {
-                let current_usage = self
-                    .usage
-                    .get(&check_date)
-                    .map(|d| d.total_units)
-                    .unwrap_or(0.0);
-
-                if current_usage > available_capacity {
-                    // This day is blocked - find the end of the blocked run
-                    latest_blocked_date =
-                        Some(self.find_blocked_run_end(check_date, available_capacity));
-                }
-                working_days_checked += 1;
-            }
-            check_date = check_date.succ_opt().unwrap_or(check_date);
-        }
-
-        match latest_blocked_date {
-            Some(end) => SlotCheckResult::BlockedUntil(end),
-            None => SlotCheckResult::Available,
-        }
-    }
-
-    /// Find the end of a contiguous blocked run starting from `start`.
-    /// Uses BTreeMap's range iteration for efficiency.
-    fn find_blocked_run_end(&self, start: NaiveDate, available_capacity: f32) -> NaiveDate {
-        let mut end = start;
-
-        // Iterate through usage entries from `start` forward
-        for (&date, day) in self.usage.range(start..) {
-            if day.total_units > available_capacity {
-                end = date;
-            } else {
-                // Found a day with available capacity - the blocked run ends before this
-                break;
-            }
-
-            // Safety limit: don't search more than 1000 days for the run end
-            if date > start + chrono::Duration::days(1000) {
-                break;
+        for _ in 0..duration_days {
+            let date = working_days.next()?;
+            if is_blocked(date) {
+                return Some(SlotCheckResult::BlockedUntil(date));
             }
         }
 
-        end
+        Some(SlotCheckResult::Available)
     }
 }
 
-/// Result of checking a slot's availability
+/// Result of checking a candidate slot.
 enum SlotCheckResult {
-    /// Slot is available for scheduling
     Available,
-    /// Slot is blocked; provides the end date of the blocking period
+    /// First blocked working day in the candidate slot. Starts through this day
+    /// would still overlap it.
     BlockedUntil(NaiveDate),
-    /// No capacity available (units > capacity)
-    NoCapacity,
 }
 
 /// A period of resource over-allocation
@@ -412,8 +367,26 @@ pub struct LevelingResult {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-// Backwards compatibility alias
 impl LevelingResult {
+    fn unchanged(schedule: &Schedule, peak_utilization: f32, diagnostics: Vec<Diagnostic>) -> Self {
+        Self {
+            original_schedule: schedule.clone(),
+            leveled_schedule: schedule.clone(),
+            shifted_tasks: vec![],
+            unresolved_conflicts: vec![],
+            project_extended: false,
+            new_project_end: schedule.project_end,
+            metrics: LevelingMetrics {
+                project_duration_increase: 0,
+                peak_utilization_before: peak_utilization,
+                peak_utilization_after: peak_utilization,
+                tasks_delayed: 0,
+                total_delay_days: 0,
+            },
+            diagnostics,
+        }
+    }
+
     /// Get the leveled schedule (alias for backwards compatibility)
     pub fn schedule(&self) -> &Schedule {
         &self.leveled_schedule
@@ -494,6 +467,19 @@ pub fn level_resources_with_options(
     calendar: &Calendar,
     options: &LevelingOptions,
 ) -> LevelingResult {
+    if let Err(error) = calendar.validate_working_days() {
+        return LevelingResult::unchanged(
+            schedule,
+            calculate_peak_utilization(project, &schedule.tasks),
+            vec![Diagnostic::error(DiagnosticCode::C002NoWorkingDays, error)
+                .with_hint("add working_days: mon-fri")],
+        );
+    }
+
+    if options.strategy == LevelingStrategy::ReadyFirst {
+        return ready_first::level(project, schedule, calendar, options);
+    }
+
     // Use hybrid leveling if strategy is Hybrid (RFC-0014)
     if options.strategy == LevelingStrategy::Hybrid {
         return hybrid_level_resources(project, schedule, calendar, options);
@@ -672,17 +658,16 @@ pub fn level_resources_with_options(
 
         // Shift the task
         let days_shifted = count_working_days(original_start, new_start, calendar);
-        let new_finish = add_working_days(new_start, duration_days, calendar);
+        let new_finish = inclusive_finish(new_start, duration_days, calendar);
 
         // Check if this would exceed max delay factor
         if let Some(max_duration) = max_allowed_duration {
-            let new_project_end = leveled_tasks
-                .values()
-                .map(|t| t.finish)
-                .chain(std::iter::once(new_finish))
-                .max()
-                .unwrap_or(schedule.project_end);
-            let new_duration = count_working_days(project.start, new_project_end, calendar);
+            let finishes = leveled_tasks
+                .iter()
+                .filter(|(id, _)| **id != candidate.task_id)
+                .map(|(_, task)| task_finish(task))
+                .chain(std::iter::once((new_finish, occupies_finish(task))));
+            let new_duration = legacy_project_duration_days(project.start, finishes, calendar);
             if new_duration > max_duration {
                 // Would exceed max delay - record as unresolved
                 unresolved_conflicts.push(UnresolvedConflict {
@@ -766,7 +751,6 @@ pub fn level_resources_with_options(
             &mut leveled_tasks,
             &mut timelines,
             &successor_map,
-            project,
             calendar,
             &mut shifted_tasks,
             &mut diagnostics,
@@ -781,11 +765,17 @@ pub fn level_resources_with_options(
         .unwrap_or(schedule.project_end);
 
     let project_extended = new_project_end > schedule.project_end;
-    let duration_increase =
-        count_working_days(schedule.project_end, new_project_end, calendar).max(0);
+    let project_duration_days = leveled_duration_days(
+        project.start,
+        schedule,
+        &leveled_tasks,
+        &shifted_tasks,
+        calendar,
+    );
+    let duration_increase = (project_duration_days - original_duration as i64).max(0);
 
     // Emit L003 if project duration increased
-    if project_extended {
+    if duration_increase > 0 {
         diagnostics.push(Diagnostic {
             code: DiagnosticCode::L003DurationIncreased,
             severity: Severity::Hint,
@@ -829,9 +819,6 @@ pub fn level_resources_with_options(
     } else {
         schedule.critical_path.clone()
     };
-
-    // Calculate new project duration
-    let project_duration_days = count_working_days(project.start, new_project_end, calendar);
 
     // Calculate peak utilization after leveling
     let peak_utilization_after = calculate_peak_utilization(project, &leveled_tasks);
@@ -1061,19 +1048,17 @@ fn process_cluster(
         };
 
         let days_shifted = count_working_days(original_start, new_start, calendar);
-        let new_finish = add_working_days(new_start, duration_days, calendar);
+        let new_finish = inclusive_finish(new_start, duration_days, calendar);
 
-        // Check max delay factor (simplified - just check against known duration)
+        // Include tasks outside this cluster when evaluating the projected finish.
         if let Some(max_duration) = max_allowed_duration {
-            let new_project_end = local_tasks
-                .values()
-                .map(|t| t.finish)
-                .chain(std::iter::once(new_finish))
-                .max()
-                .unwrap_or(new_finish);
-            // Approximate check - will be validated after merge
-            let approx_duration = (new_project_end - project.start).num_days();
-            if approx_duration > max_duration {
+            let finishes = tasks
+                .iter()
+                .filter(|(id, _)| **id != candidate.task_id)
+                .map(|(id, task)| task_finish(local_tasks.get(id).unwrap_or(task)))
+                .chain(std::iter::once((new_finish, occupies_finish(task))));
+            let new_duration = legacy_project_duration_days(project.start, finishes, calendar);
+            if new_duration > max_duration {
                 unresolved_conflicts.push(UnresolvedConflict {
                     resource_id: resource_id.clone(),
                     period: period.clone(),
@@ -1143,7 +1128,6 @@ fn process_cluster(
             &mut local_tasks,
             &mut timelines,
             successor_map,
-            project,
             calendar,
             &mut shifted_tasks,
             &mut diagnostics,
@@ -1184,7 +1168,6 @@ fn hybrid_level_resources(
 ) -> LevelingResult {
     let total_start = std::time::Instant::now();
 
-    let original_schedule = schedule.clone();
     let mut leveled_tasks = schedule.tasks.clone();
     let mut shifted_tasks = Vec::new();
     let mut unresolved_conflicts = Vec::new();
@@ -1219,23 +1202,10 @@ fn hybrid_level_resources(
 
     // If no clusters, no leveling needed
     if cluster_analysis.clusters.is_empty() {
-        return LevelingResult {
-            original_schedule,
-            leveled_schedule: schedule.clone(),
-            shifted_tasks: vec![],
-            unresolved_conflicts: vec![],
-            project_extended: false,
-            new_project_end: schedule.project_end,
-            metrics: LevelingMetrics {
-                project_duration_increase: 0,
-                peak_utilization_before,
-                peak_utilization_after: peak_utilization_before,
-                tasks_delayed: 0,
-                total_delay_days: 0,
-            },
-            diagnostics: vec![],
-        };
+        return LevelingResult::unchanged(schedule, peak_utilization_before, vec![]);
     }
+
+    let original_schedule = schedule.clone();
 
     // Build task priorities (shared, read-only)
     let task_priorities = build_task_priority_map(&leveled_tasks, project);
@@ -1363,7 +1333,6 @@ fn hybrid_level_resources(
             &mut leveled_tasks,
             &mut global_timelines,
             &successor_map,
-            project,
             calendar,
             &mut shifted_tasks,
             &mut diagnostics,
@@ -1393,11 +1362,14 @@ fn hybrid_level_resources(
         .unwrap_or(original_end);
 
     let project_extended = new_project_end > original_end;
-    let duration_increase = if project_extended {
-        count_working_days(original_end, new_project_end, calendar)
-    } else {
-        0
-    };
+    let project_duration_days = leveled_duration_days(
+        project.start,
+        schedule,
+        &leveled_tasks,
+        &shifted_tasks,
+        calendar,
+    );
+    let duration_increase = (project_duration_days - original_duration as i64).max(0);
 
     // Check for milestone date changes (L004)
     for (milestone_id, original_date) in &original_milestone_dates {
@@ -1421,7 +1393,7 @@ fn hybrid_level_resources(
     }
 
     // Project extension diagnostic
-    if project_extended {
+    if duration_increase > 0 {
         diagnostics.push(Diagnostic {
             code: DiagnosticCode::L003DurationIncreased,
             severity: Severity::Info,
@@ -1447,7 +1419,6 @@ fn hybrid_level_resources(
         schedule.critical_path.clone()
     };
 
-    let project_duration_days = count_working_days(project.start, new_project_end, calendar);
     let peak_utilization_after = calculate_peak_utilization(project, &leveled_tasks);
 
     let metrics = LevelingMetrics {
@@ -1571,12 +1542,14 @@ fn resolve_dep_path(
 /// Returns `None` if any predecessor is missing from the schedule (shouldn't happen).
 fn compute_earliest_start(
     task_id: &TaskId,
-    _project: &Project,
     leveled_tasks: &HashMap<TaskId, ScheduledTask>,
     successor_map: &SuccessorMap,
+    calendar: &Calendar,
 ) -> Option<NaiveDate> {
     // We need the task's dependencies (predecessor -> this task).
     // Scan the successor map to find all predecessors of task_id.
+    let successor = leveled_tasks.get(task_id)?;
+    let duration_days = successor.duration.as_days() as i64;
     let mut earliest = None;
 
     for (pred_id, successors) in successor_map {
@@ -1587,28 +1560,21 @@ fn compute_earliest_start(
             let pred = leveled_tasks.get(pred_id)?;
             let lag_days = lag.as_ref().map(|l| l.as_days() as i64).unwrap_or(0);
 
+            let bound = dependency_bound(
+                Dates {
+                    start: pred.start,
+                    finish: pred.finish,
+                },
+                occupies_finish(pred),
+                occupies_finish(successor),
+                *dep_type,
+                lag_days,
+                calendar,
+            )?;
             let constraint_date = match dep_type {
-                DependencyType::FinishToStart => {
-                    // Successor starts after predecessor finishes + lag
-                    pred.finish + chrono::Duration::days(lag_days + 1)
-                }
-                DependencyType::StartToStart => {
-                    // Successor starts when predecessor starts + lag
-                    pred.start + chrono::Duration::days(lag_days)
-                }
-                DependencyType::FinishToFinish => {
-                    // Successor finishes when predecessor finishes + lag
-                    // So successor start = pred.finish + lag - successor_duration
-                    let succ = leveled_tasks.get(task_id)?;
-                    let succ_dur = (succ.finish - succ.start).num_days();
-                    pred.finish + chrono::Duration::days(lag_days)
-                        - chrono::Duration::days(succ_dur)
-                }
-                DependencyType::StartToFinish => {
-                    // Successor finishes when predecessor starts + lag
-                    let succ = leveled_tasks.get(task_id)?;
-                    let succ_dur = (succ.finish - succ.start).num_days();
-                    pred.start + chrono::Duration::days(lag_days) - chrono::Duration::days(succ_dur)
+                DependencyType::FinishToStart | DependencyType::StartToStart => bound,
+                DependencyType::FinishToFinish | DependencyType::StartToFinish => {
+                    start_for_finish(bound, duration_days, calendar)
                 }
             };
 
@@ -1631,7 +1597,6 @@ fn propagate_to_successors(
     leveled_tasks: &mut HashMap<TaskId, ScheduledTask>,
     timelines: &mut HashMap<ResourceId, ResourceTimeline>,
     successor_map: &SuccessorMap,
-    project: &Project,
     calendar: &Calendar,
     shifted_tasks: &mut Vec<ShiftedTask>,
     diagnostics: &mut Vec<Diagnostic>,
@@ -1650,7 +1615,7 @@ fn propagate_to_successors(
 
     while let Some(succ_id) = queue.pop_front() {
         let Some(earliest) =
-            compute_earliest_start(&succ_id, project, leveled_tasks, successor_map)
+            compute_earliest_start(&succ_id, leveled_tasks, successor_map, calendar)
         else {
             continue;
         };
@@ -1676,8 +1641,12 @@ fn propagate_to_successors(
         // Need to shift this successor
         let original_start = task.start;
         let duration_days = task.duration.as_days() as i64;
-        let new_start = earliest;
-        let new_finish = add_working_days(new_start, duration_days, calendar);
+        let new_start = if duration_days > 0 {
+            next_working_day(earliest, calendar)
+        } else {
+            earliest
+        };
+        let new_finish = inclusive_finish(new_start, duration_days, calendar);
         let days_shifted = count_working_days(original_start, new_start, calendar);
 
         // Remove old timeline usage for all assignments
@@ -1823,14 +1792,37 @@ fn build_task_priority_map(
     map
 }
 
-/// Add working days to a date
-fn add_working_days(start: NaiveDate, days: i64, calendar: &Calendar) -> NaiveDate {
-    if days <= 0 {
+/// Advance a positive-duration task to the first working day on or after its bound.
+fn next_working_day(date: NaiveDate, calendar: &Calendar) -> NaiveDate {
+    if calendar.working_days.is_empty() {
+        return date;
+    }
+    std::iter::successors(Some(date), NaiveDate::succ_opt)
+        .find(|day| calendar.is_working_day(*day))
+        .unwrap_or(date)
+}
+
+/// Translate an inclusive minimum finish date to a minimum start date.
+fn start_for_finish(finish: NaiveDate, duration_days: i64, calendar: &Calendar) -> NaiveDate {
+    if duration_days <= 0 || calendar.working_days.is_empty() {
+        return finish;
+    }
+
+    let finish = next_working_day(finish, calendar);
+    std::iter::successors(Some(finish), NaiveDate::pred_opt)
+        .filter(|day| calendar.is_working_day(*day))
+        .nth((duration_days - 1) as usize)
+        .unwrap_or(NaiveDate::MIN)
+}
+
+/// Find the last working day of a task with a working start.
+fn inclusive_finish(start: NaiveDate, days: i64, calendar: &Calendar) -> NaiveDate {
+    if days <= 1 {
         return start;
     }
 
     let mut current = start;
-    let mut remaining = days;
+    let mut remaining = days - 1;
 
     while remaining > 0 {
         current = current.succ_opt().unwrap_or(current);
@@ -1840,6 +1832,135 @@ fn add_working_days(start: NaiveDate, days: i64, calendar: &Calendar) -> NaiveDa
     }
 
     current
+}
+
+#[derive(Clone, Copy)]
+struct Dates {
+    start: NaiveDate,
+    finish: NaiveDate,
+}
+
+/// Resolve a dependency against inclusive task dates.
+fn dependency_bound(
+    pred: Dates,
+    occupies_finish: bool,
+    successor_occupies_finish: bool,
+    dep_type: DependencyType,
+    lag: i64,
+    calendar: &Calendar,
+) -> Option<NaiveDate> {
+    let exclusive_finish = || {
+        if occupies_finish {
+            offset(pred.finish, 1, calendar)
+        } else {
+            Some(pred.finish)
+        }
+    };
+    // CPM stores finishes as exclusive working-day points. Convert a
+    // finish bound back to an inclusive date for positive-duration tasks.
+    let inclusive_bound = |date| {
+        if successor_occupies_finish {
+            offset(date, -1, calendar)
+        } else {
+            Some(date)
+        }
+    };
+    match dep_type {
+        DependencyType::FinishToStart if lag < 0 => {
+            let lead = if occupies_finish {
+                lag
+            } else {
+                lag.saturating_sub(1)
+            };
+            offset(pred.finish, lead, calendar)
+        }
+        DependencyType::FinishToStart => {
+            exclusive_finish().and_then(|date| offset(date, lag, calendar))
+        }
+        DependencyType::StartToStart => offset(pred.start, lag, calendar),
+        DependencyType::FinishToFinish => exclusive_finish()
+            .and_then(|date| offset(date, lag, calendar))
+            .and_then(inclusive_bound),
+        DependencyType::StartToFinish => {
+            offset(pred.start, lag, calendar).and_then(inclusive_bound)
+        }
+    }
+}
+
+fn offset(date: NaiveDate, days: i64, calendar: &Calendar) -> Option<NaiveDate> {
+    if days == 0 {
+        return Some(date);
+    }
+    if calendar.working_days.is_empty() {
+        return None;
+    }
+    let step = if days > 0 {
+        NaiveDate::succ_opt
+    } else {
+        NaiveDate::pred_opt
+    };
+    let working_days = std::iter::successors(step(&date), step);
+    working_days
+        .filter(|&day| calendar.is_working_day(day))
+        .nth(days.unsigned_abs() as usize - 1)
+}
+
+/// Count from the project start up to a finish event, including its date if
+/// at least one task occupies that day.
+fn project_duration_days(
+    start: NaiveDate,
+    finish: NaiveDate,
+    occupies_finish: bool,
+    calendar: &Calendar,
+) -> i64 {
+    if finish < start {
+        0
+    } else {
+        count_working_days(start, finish, calendar) + i64::from(calendar.is_working_day(start))
+            - i64::from(!occupies_finish && calendar.is_working_day(finish))
+    }
+}
+
+/// Calculate the latest exclusive finish in CPM working-day indices.
+fn legacy_project_duration_days(
+    start: NaiveDate,
+    finishes: impl Iterator<Item = (NaiveDate, bool)>,
+    calendar: &Calendar,
+) -> i64 {
+    // A milestone on a non-working day can share the previous working day's
+    // index, so track the latest occupied finish and milestone separately.
+    let mut latest = [None; 2];
+    for (date, occupies_finish) in finishes {
+        let finish = &mut latest[usize::from(occupies_finish)];
+        *finish = Some(finish.map_or(date, |previous: NaiveDate| previous.max(date)));
+    }
+
+    let milestone = latest[0].map_or(0, |date| crate::date_to_working_days(start, date, calendar));
+    let work = latest[1].map_or(0, |date| {
+        crate::date_to_working_days(start, date, calendar) + 1
+    });
+    milestone.max(work)
+}
+
+fn task_finish(task: &ScheduledTask) -> (NaiveDate, bool) {
+    (task.finish, occupies_finish(task))
+}
+
+fn occupies_finish(task: &ScheduledTask) -> bool {
+    task.duration.minutes > 0 || task.remaining_duration.minutes > 0
+}
+
+fn leveled_duration_days(
+    project_start: NaiveDate,
+    baseline: &Schedule,
+    tasks: &HashMap<TaskId, ScheduledTask>,
+    shifted: &[ShiftedTask],
+    calendar: &Calendar,
+) -> i64 {
+    if shifted.is_empty() {
+        return baseline.project_duration.as_days() as i64;
+    }
+    legacy_project_duration_days(project_start, tasks.values().map(task_finish), calendar)
 }
 
 /// Count working days between two dates (exclusive of start)
@@ -1856,28 +1977,6 @@ fn count_working_days(start: NaiveDate, end: NaiveDate, calendar: &Calendar) -> 
         if calendar.is_working_day(current) {
             count += 1;
         }
-    }
-
-    count
-}
-
-/// Count working days from start to end (both inclusive)
-fn count_working_days_between(start: NaiveDate, end: NaiveDate, calendar: &Calendar) -> i64 {
-    if end < start {
-        return 0;
-    }
-
-    let mut current = start;
-    let mut count = 0;
-
-    while current <= end {
-        if calendar.is_working_day(current) {
-            count += 1;
-        }
-        current = match current.succ_opt() {
-            Some(d) => d,
-            None => break,
-        };
     }
 
     count
@@ -2127,6 +2226,69 @@ mod tests {
     }
 
     #[test]
+    fn find_available_slot_uses_gap_between_occupied_spans() {
+        let mut timeline = ResourceTimeline::new("dev".into(), 1.0);
+        let calendar = make_test_calendar();
+        let first_start = NaiveDate::from_ymd_opt(2025, 1, 6).unwrap();
+        let first_finish = NaiveDate::from_ymd_opt(2025, 1, 9).unwrap();
+        let second_start = NaiveDate::from_ymd_opt(2025, 2, 3).unwrap();
+        let second_finish = NaiveDate::from_ymd_opt(2025, 2, 7).unwrap();
+        let gap_start = NaiveDate::from_ymd_opt(2025, 1, 10).unwrap();
+
+        timeline.add_usage(&"first".into(), first_start, first_finish, 1.0);
+        timeline.add_usage(&"second".into(), second_start, second_finish, 1.0);
+
+        assert_eq!(
+            timeline.find_available_slot(3, 1.0, first_start, &calendar),
+            Some(gap_start)
+        );
+        assert_eq!(
+            timeline.find_available_slot_with_limit(3, 1.0, first_start, &calendar, 4),
+            None
+        );
+        assert_eq!(
+            timeline.find_available_slot_with_limit(3, 1.0, first_start, &calendar, 5),
+            Some(gap_start)
+        );
+    }
+
+    #[test]
+    fn find_available_slot_advances_weekend_start() {
+        let calendar = Calendar::default();
+        let timeline = ResourceTimeline::new("dev".into(), 1.0);
+        let saturday = NaiveDate::from_ymd_opt(2026, 4, 4).unwrap();
+        let monday = NaiveDate::from_ymd_opt(2026, 4, 6).unwrap();
+
+        assert_eq!(
+            timeline.find_available_slot(1, 1.0, saturday, &calendar),
+            Some(monday)
+        );
+    }
+
+    #[test]
+    fn find_available_slot_counts_only_working_days() {
+        let mut timeline = ResourceTimeline::new("dev".into(), 1.0);
+        let calendar = make_test_calendar();
+        let friday = NaiveDate::from_ymd_opt(2025, 1, 10).unwrap();
+        let saturday = NaiveDate::from_ymd_opt(2025, 1, 11).unwrap();
+        let sunday = NaiveDate::from_ymd_opt(2025, 1, 12).unwrap();
+        let tuesday = NaiveDate::from_ymd_opt(2025, 1, 14).unwrap();
+        let wednesday = NaiveDate::from_ymd_opt(2025, 1, 15).unwrap();
+
+        timeline.add_usage(&"weekend".into(), saturday, sunday, 1.0);
+        timeline.add_usage(&"weekday".into(), tuesday, tuesday, 1.0);
+
+        assert_eq!(
+            timeline.find_available_slot(2, 1.0, friday, &calendar),
+            Some(friday)
+        );
+        assert_eq!(
+            timeline.find_available_slot(3, 1.0, friday, &calendar),
+            Some(wednesday)
+        );
+    }
+
+    #[test]
     fn find_available_slot_respects_limit() {
         let timeline = ResourceTimeline::new("dev".into(), 1.0);
         let calendar = make_test_calendar();
@@ -2135,6 +2297,24 @@ mod tests {
         // Request units exceeding capacity - should return None immediately
         let slot = timeline.find_available_slot(3, 2.0, start, &calendar);
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn find_available_slot_stops_at_limit_before_holiday() {
+        let mut timeline = ResourceTimeline::new("dev".into(), 1.0);
+        let mut calendar = make_test_calendar();
+        let start = NaiveDate::from_ymd_opt(2025, 1, 6).unwrap();
+        calendar.holidays.push(utf8proj_core::Holiday {
+            name: "Closure".into(),
+            start: start.succ_opt().unwrap(),
+            end: NaiveDate::MAX,
+        });
+        timeline.add_usage(&"blocked".into(), start, start, 1.0);
+
+        assert_eq!(
+            timeline.find_available_slot_with_limit(1, 1.0, start, &calendar, 1),
+            None
+        );
     }
 
     #[test]
@@ -2227,6 +2407,182 @@ mod tests {
     }
 
     #[test]
+    fn leveling_preserves_inclusive_duration_after_a_move() {
+        use utf8proj_core::Scheduler;
+
+        let mut project = Project::new("Inclusive finish");
+        project.start = NaiveDate::from_ymd_opt(2025, 1, 6).unwrap();
+        project.resources = vec![Resource::new("dev").capacity(1.0)];
+        project.tasks = vec![
+            Task::new("blocker")
+                .duration(Duration::days(8))
+                .assign("dev"),
+            Task::new("move").duration(Duration::days(2)).assign("dev"),
+            Task::new("successor")
+                .duration(Duration::days(1))
+                .depends_on("move"),
+        ];
+
+        let schedule = crate::CpmSolver::new().schedule(&project).unwrap();
+        let calendar = Calendar::default();
+        for strategy in [
+            LevelingStrategy::CriticalPathFirst,
+            LevelingStrategy::Hybrid,
+        ] {
+            let options = LevelingOptions {
+                strategy,
+                ..LevelingOptions::default()
+            };
+            let result = level_resources_with_options(&project, &schedule, &calendar, &options);
+            let tasks = &result.leveled_schedule.tasks;
+            let moved = &tasks["move"];
+            let successor = &tasks["successor"];
+
+            assert!(moved.start > schedule.tasks["move"].start);
+            assert_eq!(moved.start, NaiveDate::from_ymd_opt(2025, 1, 16).unwrap());
+            assert_eq!(moved.finish, NaiveDate::from_ymd_opt(2025, 1, 17).unwrap());
+            assert_eq!(moved.assignments[0].finish, moved.finish);
+            assert_eq!(
+                successor.start,
+                NaiveDate::from_ymd_opt(2025, 1, 20).unwrap()
+            );
+            assert_eq!(successor.finish, successor.start);
+        }
+    }
+
+    #[test]
+    fn legacy_leveling_propagates_working_day_lags_and_milestone_boundaries() {
+        use utf8proj_core::{Dependency, Scheduler};
+
+        let mut project = Project::new("Working-day lags");
+        let jan = |day| NaiveDate::from_ymd_opt(2025, 1, day).unwrap();
+        project.start = jan(6);
+        project.resources = vec![Resource::new("dev").capacity(1.0)];
+        project.tasks = vec![
+            Task::new("blocker")
+                .duration(Duration::days(8))
+                .assign("dev"),
+            Task::new("move").duration(Duration::days(2)).assign("dev"),
+        ];
+        for (id, dep_type, lag, days) in [
+            ("ff", DependencyType::FinishToFinish, 2, 1),
+            ("ff_long", DependencyType::FinishToFinish, 2, 2),
+            ("fs", DependencyType::FinishToStart, 2, 1),
+            ("lead", DependencyType::FinishToStart, -1, 1),
+            ("event", DependencyType::FinishToFinish, 0, 0),
+        ] {
+            project.tasks.push(
+                Task::new(id)
+                    .duration(Duration::days(days))
+                    .with_dependency(Dependency {
+                        predecessor: "move".into(),
+                        dep_type,
+                        lag: Some(Duration::days(lag)),
+                    }),
+            );
+        }
+        project.tasks.push(
+            Task::new("after_event")
+                .duration(Duration::days(1))
+                .depends_on("event"),
+        );
+        let schedule = crate::CpmSolver::new().schedule(&project).unwrap();
+        for strategy in [
+            LevelingStrategy::CriticalPathFirst,
+            LevelingStrategy::Hybrid,
+        ] {
+            let options = LevelingOptions {
+                strategy,
+                ..LevelingOptions::default()
+            };
+            let result =
+                level_resources_with_options(&project, &schedule, &Calendar::default(), &options);
+            for (id, start, finish) in [
+                ("move", 16, 17),
+                ("ff", 21, 21),
+                ("ff_long", 20, 21),
+                ("fs", 22, 22),
+                ("lead", 16, 16),
+                ("event", 20, 20),
+                ("after_event", 20, 20),
+            ] {
+                let task = &result.leveled_schedule.tasks[id];
+                assert_eq!(
+                    (task.start, task.finish),
+                    (jan(start), jan(finish)),
+                    "{strategy:?} {id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_leveling_counts_the_terminal_occupied_day_in_duration_and_cap() {
+        use utf8proj_core::{Scheduler, TaskConstraint};
+
+        let jan = |day| NaiveDate::from_ymd_opt(2025, 1, day).unwrap();
+        let calendar = Calendar::default();
+        for (start, pinned_milestone, baseline_days, moved_finish, project_end, cap) in [
+            (6, None, 2, 9, 9, 1.5),
+            (4, None, 2, 8, 8, 1.5),
+            (6, Some(11), 4, 9, 11, 1.0),
+        ] {
+            let mut project = Project::new("Inclusive project duration");
+            project.start = jan(start);
+            project.resources = vec![Resource::new("dev").capacity(1.0)];
+            project.tasks = ["a", "b"]
+                .into_iter()
+                .map(|id| Task::new(id).duration(Duration::days(2)).assign("dev"))
+                .collect();
+            if let Some(day) = pinned_milestone {
+                project.tasks.push(
+                    Task::new("pin")
+                        .milestone()
+                        .constraint(TaskConstraint::MustStartOn(jan(day))),
+                );
+            }
+
+            let schedule = crate::CpmSolver::new().schedule(&project).unwrap();
+            assert_eq!(schedule.project_duration, Duration::days(baseline_days));
+            for strategy in [
+                LevelingStrategy::CriticalPathFirst,
+                LevelingStrategy::Hybrid,
+            ] {
+                let options = LevelingOptions {
+                    strategy,
+                    ..LevelingOptions::default()
+                };
+                let result = level_resources_with_options(&project, &schedule, &calendar, &options);
+                assert_eq!(
+                    result.leveled_schedule.tasks["a"]
+                        .finish
+                        .max(result.leveled_schedule.tasks["b"].finish),
+                    jan(moved_finish)
+                );
+                assert_eq!(result.new_project_end, jan(project_end));
+                assert_eq!(result.leveled_schedule.project_duration, Duration::days(4));
+                assert_eq!(result.metrics.project_duration_increase, 4 - baseline_days);
+
+                let capped = LevelingOptions {
+                    max_project_delay_factor: Some(cap),
+                    ..options
+                };
+                let result = level_resources_with_options(&project, &schedule, &calendar, &capped);
+                assert_eq!(
+                    result.unresolved_conflicts.is_empty(),
+                    pinned_milestone.is_some()
+                );
+                assert_eq!(result.shifted_tasks.is_empty(), pinned_milestone.is_none());
+                assert_eq!(
+                    result.leveled_schedule.project_duration,
+                    schedule.project_duration
+                );
+                assert_eq!(result.metrics.project_duration_increase, 0);
+            }
+        }
+    }
+
+    #[test]
     fn level_resources_respects_dependencies() {
         use utf8proj_core::Scheduler;
 
@@ -2285,15 +2641,15 @@ mod tests {
     }
 
     #[test]
-    fn add_working_days_zero_or_negative() {
+    fn inclusive_finish_zero_or_negative() {
         let calendar = make_test_calendar();
         let start = NaiveDate::from_ymd_opt(2025, 1, 6).unwrap();
 
         // Zero days returns start (line 461)
-        assert_eq!(add_working_days(start, 0, &calendar), start);
+        assert_eq!(inclusive_finish(start, 0, &calendar), start);
 
         // Negative days also returns start (line 461)
-        assert_eq!(add_working_days(start, -5, &calendar), start);
+        assert_eq!(inclusive_finish(start, -5, &calendar), start);
     }
 
     #[test]
@@ -2904,7 +3260,7 @@ mod tests {
     /// Scan every dependency edge in a leveled schedule and assert no negative gaps.
     ///
     /// This is the invariant that was violated in 277/480 PSPLIB J30 instances.
-    fn assert_no_negative_gaps(project: &Project, schedule: &Schedule, _calendar: &Calendar) {
+    fn assert_no_negative_gaps(project: &Project, schedule: &Schedule, calendar: &Calendar) {
         let successor_map = build_successor_map(project);
         for (pred_id, successors) in &successor_map {
             let Some(pred) = schedule.tasks.get(pred_id) else {
@@ -2928,7 +3284,12 @@ mod tests {
                         succ.finish < pred.finish + chrono::Duration::days(lag_days)
                     }
                     DependencyType::StartToFinish => {
-                        succ.finish < pred.start + chrono::Duration::days(lag_days)
+                        let finish_event = if succ.duration.minutes > 0 {
+                            next_working_day(succ.finish.succ_opt().unwrap(), calendar)
+                        } else {
+                            succ.finish
+                        };
+                        finish_event < pred.start + chrono::Duration::days(lag_days)
                     }
                 };
 
@@ -3723,13 +4084,9 @@ mod tests {
         let a = &result.leveled_schedule.tasks["a"];
         let b = &result.leveled_schedule.tasks["b"];
 
-        // SF: B must finish >= A's start
-        assert!(
-            b.finish >= a.start,
-            "SF: b.finish ({}) must be >= a.start ({})",
-            b.finish,
-            a.start
-        );
+        // B's last working day is Friday, with its finish event on Monday.
+        assert_eq!(a.start, NaiveDate::from_ymd_opt(2025, 1, 13).unwrap());
+        assert_eq!(b.finish, NaiveDate::from_ymd_opt(2025, 1, 10).unwrap());
 
         assert_no_negative_gaps(&project, &result.leveled_schedule, &calendar);
     }

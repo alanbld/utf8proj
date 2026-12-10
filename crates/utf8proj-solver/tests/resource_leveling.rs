@@ -1164,6 +1164,8 @@ fn parallel_hybrid_performance() {
 #[cfg(feature = "optimal-leveling")]
 #[test]
 fn optimal_leveling_simple_conflict() {
+    use utf8proj_solver::{level_resources_with_options, LevelingOptions, LevelingStrategy};
+
     let mut project = Project::new("Optimal Test");
     project.start = date(2025, 1, 6); // Monday
 

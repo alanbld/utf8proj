@@ -116,6 +116,18 @@ utf8proj schedule example.proj
 
 **3. Or try instantly in the browser:** [alanbld.github.io/utf8proj](https://alanbld.github.io/utf8proj/)
 
+### Ready-first resource leveling
+
+```bash
+utf8proj schedule example.proj --leveling --leveling-strategy ready-first
+```
+
+Ready-first books the earliest available slot among tasks whose predecessors have been scheduled. Ties follow the order in the project file. A positive-duration task occupies its finish day. A milestone can release its successors on the same day.
+
+Ready-first supports flat, unstarted tasks with up to one concrete resource per task. All resources use the project calendar. Plans that require task constraints, progress tracking, nested groups, separate resource calendars, or resource leave produce a scheduling error.
+
+The leveled schedule supplies the planned and forecast dates. Early and late CPM dates and the critical path describe the calculation before leveling. The slot search uses the same working-day limit as legacy leveling. Use `--max-delay-factor` to cap the resulting duration.
+
 ---
 
 ## What You Get

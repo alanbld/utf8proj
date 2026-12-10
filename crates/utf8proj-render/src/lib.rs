@@ -157,6 +157,14 @@ pub struct SvgRenderer {
     pub highlight_critical: bool,
 }
 
+fn gantt_bar_width(task: &ScheduledTask, pixels_per_day: f64) -> f64 {
+    (((task.finish - task.start).num_days() + 1) as f64 * pixels_per_day).max(4.0)
+}
+
+fn is_point(task: &ScheduledTask) -> bool {
+    task.duration.minutes == 0 && task.remaining_duration.minutes == 0 && task.start == task.finish
+}
+
 impl Default for SvgRenderer {
     fn default() -> Self {
         Self {
@@ -226,7 +234,7 @@ impl SvgRenderer {
 
     /// Calculate pixels per day based on date range
     fn pixels_per_day(&self, start: NaiveDate, end: NaiveDate) -> f64 {
-        let days = (end - start).num_days().max(1) as f64;
+        let days = ((end - start).num_days() + 1).max(1) as f64;
         self.chart_width as f64 / days
     }
 
@@ -390,13 +398,9 @@ impl SvgRenderer {
 
         // Calculate bar position and width
         let x_start = self.date_to_x(task.start, project_start, px_per_day);
-        let x_end = self.date_to_x(task.finish, project_start, px_per_day);
-        let bar_width = (x_end - x_start).max(4.0); // Minimum width for visibility
+        let bar_width = crate::gantt_bar_width(task, px_per_day);
 
-        // Determine if this is a milestone (zero duration)
-        let is_milestone = task.duration.minutes == 0;
-
-        if is_milestone {
+        if is_point(task) {
             // Draw diamond for milestone
             let cx = x_start;
             let cy = (bar_y + bar_height / 2) as f64;
@@ -741,6 +745,44 @@ mod tests {
             planned_value: 0,
             earned_value: 0,
             spi: 1.0,
+        }
+    }
+
+    #[test]
+    fn gantt_bars_cover_each_scheduled_day() {
+        let project = create_test_project();
+        let mut schedule = create_test_schedule();
+        let first = schedule.tasks.get_mut("task1").unwrap();
+        first.finish = first.start;
+        first.duration = Duration::zero();
+        first.remaining_duration = Duration::days(1);
+
+        let last = schedule.tasks.get_mut("task2").unwrap();
+        last.start = project.start.succ_opt().unwrap();
+        last.finish = last.start.succ_opt().unwrap();
+        last.duration = Duration::days(2);
+        schedule.project_end = last.finish;
+
+        let renderer = SvgRenderer::new().chart_width(300);
+        let svg = renderer.render(&project, &schedule).unwrap();
+        assert!(svg.contains(r#"width="100" x="200""#));
+        // The last bar ends at x=500, the right edge of the SVG timeline.
+        assert!(svg.contains(r#"width="200" x="300""#));
+
+        let html = HtmlGanttRenderer::new()
+            .chart_width(500)
+            .render(&project, &schedule)
+            .unwrap();
+        for (task, x, width) in [("task1", 570, 100), ("task2", 670, 200)] {
+            let bar = html
+                .lines()
+                .find(|line| {
+                    line.contains("class=\"task-bar\"")
+                        && line.contains(&format!(r#"data-task="{task}""#))
+                })
+                .unwrap();
+            assert!(bar.contains(&format!(r#"x="{x}""#)), "{bar}");
+            assert!(bar.contains(&format!(r#"width="{width}""#)));
         }
     }
 

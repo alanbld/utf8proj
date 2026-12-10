@@ -423,7 +423,7 @@ impl HtmlGanttRenderer {
 
     /// Calculate pixels per day based on date range
     fn pixels_per_day(&self, start: NaiveDate, end: NaiveDate) -> f64 {
-        let days = (end - start).num_days().max(1) as f64;
+        let days = ((end - start).num_days() + 1).max(1) as f64;
         self.chart_width as f64 / days
     }
 
@@ -561,14 +561,11 @@ impl HtmlGanttRenderer {
         schedule: &Schedule,
         tasks: &[TaskDisplay],
     ) -> String {
-        let (project_start, project_end) = self.compute_visible_date_range(project, schedule, tasks);
-        let px_per_day = self.pixels_per_day(project_start, project_end);
-
         let total_width = self.padding * 2 + self.label_width + self.chart_width;
         let total_height =
             self.padding * 2 + self.header_height + (tasks.len() as u32 * self.row_height) + 50;
 
-        let svg_content = self.generate_svg(project, schedule, tasks, px_per_day);
+        let svg_content = self.generate_svg(project, schedule, tasks);
         let css = self.generate_css();
         let js = if self.interactive {
             self.generate_js(tasks)
@@ -630,11 +627,10 @@ impl HtmlGanttRenderer {
         project: &Project,
         schedule: &Schedule,
         tasks: &[TaskDisplay],
-        px_per_day: f64,
     ) -> String {
         let mut svg = String::new();
-        let project_start = project.start;
-        let project_end = schedule.project_end;
+        let (project_start, project_end) = self.compute_visible_date_range(project, schedule, tasks);
+        let px_per_day = self.pixels_per_day(project_start, project_end);
 
         // Background
         svg.push_str(&format!(
@@ -888,12 +884,9 @@ impl HtmlGanttRenderer {
         // Task bar (if scheduled)
         if let Some(scheduled) = task_display.scheduled {
             let x_start = self.date_to_x(scheduled.start, project_start, px_per_day);
-            let x_end = self.date_to_x(scheduled.finish, project_start, px_per_day);
-            let bar_width = (x_end - x_start).max(4.0);
+            let bar_width = crate::gantt_bar_width(scheduled, px_per_day);
 
-            let is_milestone = scheduled.duration.minutes == 0;
-
-            if is_milestone && !is_collapsed {
+            if crate::is_point(scheduled) && !is_collapsed {
                 // Diamond for milestone (not shown when collapsed)
                 let cx = x_start;
                 let cy = (bar_y + bar_height / 2) as f64;
@@ -989,10 +982,13 @@ impl HtmlGanttRenderer {
         svg.push('\n');
 
         // Build task position map
-        let mut task_positions: HashMap<&str, (usize, &ScheduledTask)> = HashMap::new();
+        let mut task_positions: HashMap<&str, (usize, &ScheduledTask, TaskVisibility)> = HashMap::new();
         for (row, task_display) in tasks.iter().enumerate() {
             if let Some(scheduled) = task_display.scheduled {
-                task_positions.insert(&task_display.qualified_id, (row, scheduled));
+                task_positions.insert(
+                    &task_display.qualified_id,
+                    (row, scheduled, task_display.visibility),
+                );
             }
         }
 
@@ -1007,19 +1003,19 @@ impl HtmlGanttRenderer {
                         &task_positions,
                     );
 
-                    if let Some((from_row, from_scheduled)) =
+                    if let Some((from_row, from_scheduled, from_visibility)) =
                         pred_id.and_then(|id| task_positions.get(id.as_str()))
                     {
                         let to_row = task_positions
                             .get(task_display.qualified_id.as_str())
-                            .map(|(r, _)| *r)
+                            .map(|(row, ..)| *row)
                             .unwrap_or(0);
 
                         let arrow = self.render_arrow(
                             *from_row,
-                            from_scheduled,
+                            (from_scheduled, *from_visibility),
                             to_row,
-                            to_scheduled,
+                            (to_scheduled, task_display.visibility),
                             &dep.dep_type,
                             project_start,
                             px_per_day,
@@ -1039,7 +1035,7 @@ impl HtmlGanttRenderer {
         &self,
         dep_path: &str,
         from_id: &str,
-        positions: &HashMap<&str, (usize, &ScheduledTask)>,
+        positions: &HashMap<&str, (usize, &ScheduledTask, TaskVisibility)>,
     ) -> Option<String> {
         // Try absolute path first
         if positions.contains_key(dep_path) {
@@ -1062,9 +1058,9 @@ impl HtmlGanttRenderer {
     fn render_arrow(
         &self,
         from_row: usize,
-        from_task: &ScheduledTask,
+        from_task: (&ScheduledTask, TaskVisibility),
         to_row: usize,
-        to_task: &ScheduledTask,
+        to_task: (&ScheduledTask, TaskVisibility),
         dep_type: &utf8proj_core::DependencyType,
         project_start: NaiveDate,
         px_per_day: f64,
@@ -1083,52 +1079,32 @@ impl HtmlGanttRenderer {
             + bar_y_offset
             + bar_height / 2.0;
 
-        let (from_x, to_x) = match dep_type {
-            utf8proj_core::DependencyType::FinishToStart => {
-                let fx = self.date_to_x(from_task.finish, project_start, px_per_day) + 2.0;
-                let tx = self.date_to_x(to_task.start, project_start, px_per_day) - 2.0;
-                (fx, tx)
-            }
-            utf8proj_core::DependencyType::StartToStart => {
-                let fx = self.date_to_x(from_task.start, project_start, px_per_day) - 2.0;
-                let tx = self.date_to_x(to_task.start, project_start, px_per_day) - 2.0;
-                (fx, tx)
-            }
-            utf8proj_core::DependencyType::FinishToFinish => {
-                let fx = self.date_to_x(from_task.finish, project_start, px_per_day) + 2.0;
-                let tx = self.date_to_x(to_task.finish, project_start, px_per_day) + 2.0;
-                (fx, tx)
-            }
-            utf8proj_core::DependencyType::StartToFinish => {
-                let fx = self.date_to_x(from_task.start, project_start, px_per_day) - 2.0;
-                let tx = self.date_to_x(to_task.finish, project_start, px_per_day) + 2.0;
-                (fx, tx)
+        use utf8proj_core::DependencyType::*;
+        let (from_finish, to_finish) = match dep_type {
+            FinishToStart => (true, false),
+            StartToStart => (false, false),
+            FinishToFinish => (true, true),
+            StartToFinish => (false, true),
+        };
+        let edge = |(task, visibility): (&ScheduledTask, TaskVisibility), at_finish| {
+            let start = self.date_to_x(task.start, project_start, px_per_day);
+            if at_finish {
+                let width = if crate::is_point(task) && visibility != TaskVisibility::Collapsed {
+                    0.0
+                } else {
+                    crate::gantt_bar_width(task, px_per_day)
+                };
+                (start + width + 2.0, 15.0)
+            } else {
+                (start - 2.0, -15.0)
             }
         };
-
-        // Create curved path
-        let mid_x = (from_x + to_x) / 2.0;
-        let path = if (to_row as i32 - from_row as i32).abs() <= 1 {
-            // Simple curve for adjacent rows
-            format!(
-                "M{},{} C{},{} {},{} {},{}",
-                from_x, from_y, mid_x, from_y, mid_x, to_y, to_x, to_y
-            )
-        } else {
-            // More complex path for distant rows
-            let offset = 15.0;
-            format!(
-                "M{},{} L{},{} L{},{} L{},{}",
-                from_x,
-                from_y,
-                from_x + offset,
-                from_y,
-                from_x + offset,
-                to_y,
-                to_x,
-                to_y
-            )
-        };
+        let (from_x, from_offset) = edge(from_task, from_finish);
+        let (to_x, to_offset) = edge(to_task, to_finish);
+        let depart = from_x + from_offset;
+        let approach = to_x + to_offset;
+        let lane = to_y + (from_y - to_y).signum() * self.row_height as f64 / 2.0;
+        let path = format!("M{from_x},{from_y} H{depart} V{lane} H{approach} V{to_y} H{to_x}");
 
         format!(
             r#"                    <path d="{path}" fill="none" stroke="{color}" stroke-width="1.5" marker-end="url(#arrowhead)" class="dep-arrow"/>

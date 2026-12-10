@@ -596,6 +596,16 @@ impl Project {
         }
     }
 
+    /// Return the named project calendar, the first declared calendar, or the default.
+    pub fn effective_calendar(&self) -> Calendar {
+        self.calendars
+            .iter()
+            .find(|calendar| calendar.id == self.calendar)
+            .or_else(|| self.calendars.first())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Get a task by ID (searches recursively)
     pub fn get_task(&self, id: &str) -> Option<&Task> {
         fn find_task<'a>(tasks: &'a [Task], id: &str) -> Option<&'a Task> {
@@ -1371,6 +1381,17 @@ impl Default for Calendar {
 }
 
 impl Calendar {
+    /// Require at least one weekday on which work can be scheduled.
+    pub fn validate_working_days(&self) -> Result<(), String> {
+        if self.working_days.iter().all(|&day| day > 6) {
+            return Err(format!(
+                "calendar '{}' has no working days defined",
+                self.id
+            ));
+        }
+        Ok(())
+    }
+
     /// Calculate working hours per day
     pub fn hours_per_day(&self) -> f64 {
         self.working_hours.iter().map(|r| r.duration_hours()).sum()
