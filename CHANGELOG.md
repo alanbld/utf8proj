@@ -5,6 +5,11 @@ All notable changes to utf8proj are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.1] - 2026-12-09
+
+### Fixed
+- HTML and SVG Gantt bars fill the finish day.
+
 ## [0.18.0] - 2026-12-09
 
 ### Added
